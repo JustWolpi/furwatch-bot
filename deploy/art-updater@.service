@@ -1,0 +1,17 @@
+# Шаблон: deploy/install.sh подставит путь и пользователя.
+# Имя бота идёт после @: art-updater@e621, art-updater@inkbunny, art-updater@pawchive
+[Unit]
+Description=Арт-бот %i
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+User=@USER@
+WorkingDirectory=@DIR@
+ExecStart=@DIR@/venv/bin/python -u %i_updater.py
+Restart=always
+RestartSec=5
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target
