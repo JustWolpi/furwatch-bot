@@ -81,13 +81,51 @@ def parse_links(text):
                               for service, author_id in AUTHOR_LINK_RE.findall(text)))
 
 
+IMAGE_EXTS = (".jpg", ".jpeg", ".png", ".webp", ".gif")
+PREVIEW_EXTS = (".jpg", ".jpeg", ".png", ".webp")
+
+
+def collect_files(post):
+    """Уникальные файлы поста (основной + вложения) без повторов по path."""
+    seen = set()
+    files = []
+    for item in (post.get("file"), *(post.get("attachments") or [])):
+        if not isinstance(item, dict):
+            continue
+        path = item.get("path")
+        if not path or path in seen:
+            continue
+        seen.add(path)
+        files.append(item)
+    return files
+
+
 def preview_images(post):
-    files = [post.get("file"), *(post.get("attachments") or [])]
-    paths = [f.get("path") for f in files if isinstance(f, dict) and f.get("path")]
+    paths = [item["path"] for item in collect_files(post)]
     return tuple(
         THUMBNAIL_URL.format(path=path) for path in paths
-        if path.lower().endswith((".jpg", ".jpeg", ".png", ".webp"))
+        if path.lower().endswith(PREVIEW_EXTS)
     )[:1]
+
+
+def attachment_summary(post, has_preview):
+    """Подпись о количестве оставшихся фото и других вложений."""
+    files = collect_files(post)
+    total = len(files)
+    if not total:
+        return ""
+    image_count = sum(1 for item in files if item["path"].lower().endswith(IMAGE_EXTS))
+    other_count = total - image_count
+    if has_preview:
+        extra_images = max(0, image_count - 1)
+        if extra_images > 0 and other_count > 0:
+            return f"\n📎 Ещё фото: {extra_images}, других вложений: {other_count}"
+        if extra_images > 0:
+            return f"\n📎 Ещё фото: {extra_images}"
+        if other_count > 0:
+            return f"\n📎 Ещё вложений: {other_count}"
+        return ""
+    return f"\n📎 Вложений: {total}"
 
 
 def load_posts(author, session):
@@ -100,15 +138,17 @@ def load_posts(author, session):
     data = response.json()
     if isinstance(data, dict):
         raise RuntimeError(f"Ошибка API Pawchive: {data.get('error', 'неожиданный ответ')}")
-    return [
-        Post(
+    posts = []
+    for post in data or []:
+        previews = preview_images(post)
+        summary = attachment_summary(post, bool(previews))
+        posts.append(Post(
             str(post["id"]),
             f"Пост от <b>{TITLE_MARK}</b>!\n\n<b>{escape(post.get('title') or 'Без названия')}</b>\n"
-            f"{author_url(author)}/post/{post['id']}",
-            preview_images(post),
-        )
-        for post in data or []
-    ]
+            f"{author_url(author)}/post/{post['id']}{summary}",
+            previews,
+        ))
+    return posts
 
 
 def load_title(author, session):
@@ -126,6 +166,7 @@ class PawchiveBot(ArtBot):
     title = "Pawchive"
     add_example = f"/add https://{DOMAIN}/patreon/user/123"
     image_headers = HEADERS
+    caption_above_media = True
     owner_only_bot = not env_bool("PAWCHIVE_FOR_USERS", True)
 
     def migrate_data(self):

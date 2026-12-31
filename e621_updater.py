@@ -1,4 +1,4 @@
-"""Бот e621: новинки художников, рулетка и топ вчерашнего дня."""
+"""Бот e621: новинки по тегам и художникам, рулетка и топ вчерашнего дня."""
 import random
 import re
 import threading
@@ -38,8 +38,6 @@ TOP_RETRY_SECONDS = (5 * 60, 10 * 60)  # паузы, если топ не уда
 ALBUM_PHOTO_BYTES = 3 * 1024 * 1024  # альбом держится в памяти целиком, поэтому лимит строже
 LIST_PAGE = 20
 
-# Категории тегов, в которых бывают художники: artist и contributor
-ARTIST_CATEGORIES = (1, 2)
 # Служебные теги из категории «художник»
 NON_ARTIST_TAGS = {"avoid_posting", "conditional_dnp", "epilepsy_warning", "sound_warning"}
 RATINGS = {"s": "Safe 🟢", "q": "Questionable 🟡", "e": "Explicit 🔴"}
@@ -172,7 +170,10 @@ def to_post(post):
 class E621Bot(ArtBot):
     name = "e621"
     title = "e621"
-    add_example = "/add художник, ещё_художник"
+    add_example = "/add тег, художник"
+    add_description = "Подписаться на теги и художников"
+    remove_description = "Отписаться от тегов и художников"
+    status_noun = "Тегов"
     image_headers = HEADERS
 
     def __init__(self):
@@ -232,7 +233,7 @@ class E621Bot(ArtBot):
             try:
                 posts = self._fetch_window(artists, last_id)
             except Exception as e:
-                self.source_error(f"художников: {len(artists)}", e, result)
+                self.source_error(f"тегов: {len(artists)}", e, result)
                 complete = False
                 continue
             newest = max([newest, *(post["id"] for post in posts)])
@@ -271,10 +272,10 @@ class E621Bot(ArtBot):
     # --- Подписки ---
 
     def register_extra_commands(self):
-        self.add_command("anim", "Только анимации от художника, вкл/выкл", self.cmd_anim)
+        self.add_command("anim", "Только анимации по тегу, вкл/выкл", self.cmd_anim)
         self.add_command("prefs", "Любимые теги для рулетки и топа", self.cmd_prefs, heavy=True)
         self.add_command("blacklist", "Чёрный список тегов", self.cmd_blacklist, heavy=True)
-        self.add_command("daily", "Рулетка: случайный художник и две работы", self.cmd_daily, heavy=True)
+        self.add_command("daily", "Рулетка: случайный тег из подписок и две работы", self.cmd_daily, heavy=True)
         self.add_command("top", f"Топ-{TOP_COUNT} за вчера", self.cmd_top, heavy=True)
         self.add_callback("anim", self.on_anim)
         self.add_callback("list", self.on_list)
@@ -283,7 +284,7 @@ class E621Bot(ArtBot):
     def cmd_add(self, request):
         names = [name.lower() for name in parse_names(request.args)]
         if not names:
-            return "Напиши теги художников, можно сразу несколько: <code>/add один, другой</code>"
+            return "Напиши теги или художников, можно сразу несколько: <code>/add тег, художник</code>"
         if len(names) > MAX_NAMES_PER_COMMAND:
             return f"За один раз можно добавить не больше {MAX_NAMES_PER_COMMAND} имён."
 
@@ -293,15 +294,13 @@ class E621Bot(ArtBot):
         found = resolve_tags(names) if names else {}
         baseline = newest_post_id() if found else None
 
-        added, wrong, extra = [], [], []
+        added, extra = [], []
         for name in names:
             if name not in found:
                 continue
-            tag, category = found[name]
+            tag, _category = found[name]
             if tag in current:
                 already.append(name)
-            elif category not in ARTIST_CATEGORIES or tag in NON_ARTIST_TAGS:
-                wrong.append(name)
             elif self.storage.subscribe(request.chat_id, tag, tag, baseline,
                                         limit=self.limit_for(request.chat_id)):
                 current.add(tag)
@@ -312,7 +311,6 @@ class E621Bot(ArtBot):
             ("✅ Слежу", added),
             ("👌 Уже в подписках", already),
             ("🤷 Не нашёл", [name for name in names if name not in found]),
-            ("🚫 Это не художники", wrong),
             (f"📦 Не поместились, лимит {self.limit_for(request.chat_id)}", extra),
         )
 
@@ -359,7 +357,7 @@ class E621Bot(ArtBot):
     def cmd_anim(self, request):
         names = parse_names(request.args)
         if not names:
-            return "Напиши, кого переключить: <code>/anim художник</code>. Ещё это умеют кнопки в /list"
+            return "Напиши, какой тег переключить: <code>/anim тег</code>. Ещё это умеют кнопки в /list"
         subscriptions = {sub.author: sub for sub in self.storage.subscriptions(request.chat_id)}
         enabled, disabled, unknown = [], [], []
         for name in names:
@@ -484,17 +482,17 @@ class E621Bot(ArtBot):
         if not chosen:
             return "Не удалось найти подходящие арты. Попробуй крутнуть ещё раз! 😔"
 
-        lines = [f"🎲 <b>Художник рулетки:</b> {escape(sub.title)}"]
+        lines = [f"🎲 <b>Тег рулетки:</b> {escape(sub.title)}"]
         if prefs:
             lines.append(f"🎯 <b>Любимые теги:</b> {escape(', '.join(prefs))}")
             lines.append(f"✅ <b>Найдено постов с ними:</b> {len(matched)}" if matched else
-                         "⚠️ С этими тегами у художника ничего нет, показываю случайные")
+                         "⚠️ С этими любимыми тегами ничего не нашлось, показываю случайные")
         lines.append("")
         for i, (hits, post) in enumerate(chosen, 1):
             suffix = f" — 🏷 {escape(', '.join(hits))}" if hits else ""
             lines.append(f"🔗 Арт {i}: {post_url(post)}{suffix}")
         link = f"{API_URL}/posts?tags={quote(sub.author)}"
-        lines.append(f"\n🔎 <i><a href='{link}'>Искать всё от {escape(sub.title)}</a></i>")
+        lines.append(f"\n🔎 <i><a href='{link}'>Искать всё по {escape(sub.title)}</a></i>")
         return "\n".join(lines)
 
     @staticmethod

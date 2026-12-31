@@ -11,6 +11,13 @@ API_URL = "https://inkbunny.net"
 SESSION_EXPIRED_CODES = (1, 2)
 POSTS_PER_ARTIST = 50  # с запасом, чтобы не терять посты после простоя
 MAX_NAMES_PER_COMMAND = 20  # каждое имя проверяется отдельным запросом
+IMAGE_HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+        "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+    ),
+    "Referer": f"{API_URL}/",
+}
 
 
 class Inkbunny:
@@ -65,11 +72,17 @@ class Inkbunny:
 
 
 def preview_images(sub):
-    """Ссылки на превью: сама картинка в экранном размере, затем миниатюра."""
-    keys = ["thumbnail_url_huge", "thumbnail_url_large", "thumbnail_url_medium"]
+    """Ссылки на превью: экранный размер картинки, затем миниатюры."""
+    keys = [
+        "thumbnail_url_huge_noncustom",
+        "thumbnail_url_huge",
+        "thumbnail_url_large",
+        "thumbnail_url_medium",
+    ]
     if sub.get("mimetype") in ("image/jpeg", "image/png"):
         keys.insert(0, "file_url_screen")
-    return tuple(sub[key] for key in keys if sub.get(key))[:2]
+    urls = (sub[key] for key in keys if sub.get(key))
+    return tuple(dict.fromkeys(urls))[:3]
 
 
 def to_post(sub, artist):
@@ -89,6 +102,7 @@ class InkbunnyBot(ArtBot):
     name = "inkbunny"
     title = "Inkbunny"
     add_example = "/add автор, ещё_автор"
+    image_headers = IMAGE_HEADERS
 
     def __init__(self):
         self.api = Inkbunny(env("INKBUNNY_USERNAME"), env("INKBUNNY_PASSWORD"))

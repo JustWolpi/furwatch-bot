@@ -104,7 +104,11 @@ class ArtBot:
     name = ""   # ключ в базе и в настройках
     title = ""  # название для людей
     add_example = "/add имя"
+    add_description = "Подписаться на авторов"
+    remove_description = "Отписаться от авторов"
+    status_noun = "Авторов"
     image_headers = None
+    caption_above_media = False
     owner_only_bot = False
 
     def __init__(self):
@@ -270,8 +274,8 @@ class ArtBot:
     def _register_commands(self):
         for name in ("start", "help"):
             self.add_command(name, "", self.cmd_help)
-        self.add_command("add", "Подписаться на авторов", self.cmd_add, heavy=True)
-        self.add_command("remove", "Отписаться от авторов", self.cmd_remove)
+        self.add_command("add", self.add_description, self.cmd_add, heavy=True)
+        self.add_command("remove", self.remove_description, self.cmd_remove)
         self.add_command("list", "Мои подписки", self.cmd_list)
         self.add_command("update", "Проверить новые посты сейчас", self.cmd_update, heavy=True)
         self.register_extra_commands()
@@ -403,7 +407,7 @@ class ArtBot:
             lines.append("Последняя проверка: ещё не было")
         lines.append(f"Интервал: {self.interval // 60} мин")
         polled = self.storage.subscriptions_to_poll()
-        lines.append(f"Авторов: {len({sub.author for sub in polled})}, подписок на них: {len(polled)}")
+        lines.append(f"{self.status_noun}: {len({sub.author for sub in polled})}, подписок на них: {len(polled)}")
         mode = "открытый" if ACCESS_MODE == "open" else "по списку"
         lines.append(f"Пользователей: {len(self.storage.active_users())}, доступ: {mode}")
 
@@ -535,8 +539,10 @@ class ArtBot:
                 if not photo:
                     break
                 try:
-                    message = self.deliver(self.bot.send_photo, chat_id, photo, caption=post.text,
-                                           parse_mode="HTML")
+                    photo_kwargs = {"caption": post.text, "parse_mode": "HTML"}
+                    if self.caption_above_media:
+                        photo_kwargs["show_caption_above_media"] = True
+                    message = self.deliver(self.bot.send_photo, chat_id, photo, **photo_kwargs)
                     self.remember_photo(url, message)
                     return
                 except ApiTelegramException as e:
