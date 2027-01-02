@@ -306,12 +306,18 @@ class ArtBot:
         return None if chat_id == OWNER_ID else MAX_ARTISTS
 
     def cmd_remove(self, request):
-        names = parse_names(request.args)
-        if not names:
-            return "Напиши, от кого отписаться, можно сразу от нескольких: <code>/remove имя, ещё_имя</code>"
         subscriptions = {}
         for sub in self.storage.subscriptions(request.chat_id):
             subscriptions[sub.author.casefold()] = subscriptions[sub.title.casefold()] = sub
+        # Сначала проверяем целиком: нужно для составных подписок с пробелами (/pair)
+        whole = " ".join(request.args.split()).casefold()
+        if whole and whole in subscriptions:
+            sub = subscriptions[whole]
+            self.storage.unsubscribe(request.chat_id, sub.author)
+            return self.report(("🗑 Больше не слежу", [sub.title]))
+        names = parse_names(request.args)
+        if not names:
+            return "Напиши, от кого отписаться, можно сразу от нескольких: <code>/remove имя, ещё_имя</code>"
         removed, unknown = [], []
         for name in names:
             sub = subscriptions.get(name.casefold())

@@ -50,6 +50,7 @@ LIST_PAGE = 20
 NON_ARTIST_TAGS = {"avoid_posting", "conditional_dnp", "epilepsy_warning", "sound_warning"}
 RATINGS = {"s": "Safe 🟢", "q": "Questionable 🟡", "e": "Explicit 🔴"}
 RATING_TAG_RE = re.compile(r"rating:[sqe]")
+PAIR_META_RE = re.compile(r"^(?:-?rating:[sqe]|score:(?:<=|>=|<|>|=)?-?\d+|type:[a-z0-9]+)$")
 
 
 def chunks(items, size):
@@ -376,14 +377,18 @@ class E621Bot(ArtBot):
                     self.storage.set_baseline(sub.id, baseline)
             subscriptions = self.storage.subscriptions_to_poll()
 
-        by_artist = defaultdict(list)
+        by_tag = defaultdict(list)
+        by_query = defaultdict(list)
         for sub in subscriptions:
-            by_artist[sub.author].append(sub)
+            if " " in sub.author:
+                by_query[sub.author].append(sub)
+            else:
+                by_tag[sub.author].append(sub)
         blocked = {sub.chat_id: set(self.storage.tags(sub.chat_id, BLOCK)) for sub in subscriptions}
 
         last_id = int(self.storage.get_meta("last_id") or 0)
         newest, complete = last_id, True
-        for artists in chunks(sorted(by_artist), ARTISTS_PER_QUERY):
+        for artists in chunks(sorted(by_tag), ARTISTS_PER_QUERY):
             try:
                 posts = self._fetch_window(artists, last_id)
             except Exception as e:
@@ -392,7 +397,16 @@ class E621Bot(ArtBot):
                 continue
             newest = max([newest, *(post["id"] for post in posts)])
             for post in reversed(posts):  # от старых к новым
-                self._distribute(post, artists, by_artist, blocked, result)
+                self._distribute(post, artists, by_tag, blocked, result)
+        for query, subs in sorted(by_query.items()):
+            try:
+                posts = fetch_posts(query, POSTS_PER_PAGE)
+            except Exception as e:
+                self.source_error(f"пара: {query}", e, result)
+                continue
+            newest = max([newest, *(post["id"] for post in posts)])
+            for post in reversed(posts):
+                self._distribute_query(post, subs, blocked, result)
         if complete:  # иначе в следующий раз нужно заглянуть так же далеко
             self.storage.set_meta("last_id", newest)
 
@@ -423,9 +437,26 @@ class E621Bot(ArtBot):
         for chat_id in sorted(recipients):
             self.deliver_post(chat_id, to_post(post), result)
 
+    def _distribute_query(self, post, subs, blocked, result):
+        """Отправляет пост подписчикам составного запроса (/pair) с учётом их фильтров."""
+        tags = post_tags(post)
+        recipients = {
+            sub.chat_id
+            for sub in subs
+            if post["id"] > sub.baseline
+            and (not sub.animation or "animation" in tags)
+            and not is_blocked(post, blocked[sub.chat_id], self._account_rules_for(sub.chat_id))
+        }
+        if recipients:
+            recipients -= self.storage.recipients_of(post["id"])
+        for chat_id in sorted(recipients):
+            self.deliver_post(chat_id, to_post(post), result)
+
     # --- Подписки ---
 
     def register_extra_commands(self):
+        self.add_command("pair", "Подписаться на пару тегов и фильтры: /pair тег1 тег2 score:>50",
+                         self.cmd_pair, heavy=True)
         self.add_command("anim", "Только анимации по тегу, вкл/выкл", self.cmd_anim)
         self.add_command("prefs", "Любимые теги для рулетки и топа", self.cmd_prefs, heavy=True)
         self.add_command("blacklist", "Чёрный список тегов", self.cmd_blacklist, heavy=True)
@@ -436,6 +467,51 @@ class E621Bot(ArtBot):
         self.add_callback("anim", self.on_anim)
         self.add_callback("list", self.on_list)
         self.add_callback("reroll", self.on_reroll)
+
+    def cmd_pair(self, request):
+        """Подписка на комбинацию тегов (И) с опциональными фильтрами вроде score:>50."""
+        raw_tokens = [tok.lower().lstrip("~") for tok in re.split(r"[\s,]+", request.args.strip()) if tok]
+        raw_tokens = [tok for tok in raw_tokens if tok]
+        if not raw_tokens:
+            return (
+                "Напиши теги, которые должны быть в посте <b>вместе</b>, и при желании фильтры:\n"
+                "<code>/pair mei_(nitw) gregg_(nitw) score:&gt;50</code>"
+            )
+        if len(raw_tokens) > 20:
+            return "В одной связке можно указать не больше 20 тегов и фильтров."
+
+        meta_filters, pos_raw, neg_raw = [], [], []
+        for tok in raw_tokens:
+            if PAIR_META_RE.fullmatch(tok):
+                meta_filters.append(tok)
+            elif tok.startswith("-") and len(tok) > 1:
+                neg_raw.append(tok[1:])
+            else:
+                pos_raw.append(tok)
+
+        if not pos_raw:
+            return "Нужен хотя бы один обычный тег, например: <code>/pair wolf dragon score:&gt;50</code>"
+
+        to_resolve = list(dict.fromkeys(pos_raw + neg_raw))
+        found = resolve_tags(to_resolve)
+        missing = [name for name in to_resolve if name not in found]
+        if missing:
+            return self.report(("🤷 Не нашёл на e621", missing))
+
+        pos_tags = sorted({found[name][0] for name in pos_raw})
+        neg_tags = sorted({f"-{found[name][0]}" for name in neg_raw})
+        metas = sorted(set(meta_filters))
+        query = " ".join([*pos_tags, *neg_tags, *metas])
+
+        current = {sub.author for sub in self.storage.subscriptions(request.chat_id)}
+        if query in current:
+            return f"👌 Уже в подписках: <code>{escape(query)}</code>"
+
+        baseline = newest_post_id()
+        if not self.storage.subscribe(request.chat_id, query, query, baseline,
+                                      limit=self.limit_for(request.chat_id)):
+            return f"📦 Не поместилось, лимит {self.limit_for(request.chat_id)}"
+        return f"✅ Слежу за связкой: <code>{escape(query)}</code>"
 
     def cmd_add(self, request):
         names = [name.lower() for name in parse_names(request.args)]
