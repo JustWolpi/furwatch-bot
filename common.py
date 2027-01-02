@@ -19,8 +19,6 @@ DATA_DIR = BASE_DIR / "bot_data"
 
 # Паузы перед повтором, если до Telegram не удалось достучаться
 RETRY_PAUSES = (5, 10)
-# Ограничения Telegram на фото, подпись и сообщение
-MAX_PHOTO_BYTES = 10 * 1024 * 1024
 
 log = logging.getLogger("updater")
 
@@ -56,6 +54,10 @@ def env_list(name):
 
 def env_bool(name, default):
     return env(name, "1" if default else "0").lower() in ("1", "true", "yes", "on", "да")
+
+
+# Лимит веса фото в памяти (на диск ничего не пишется; лимит Telegram sendPhoto — 10 МБ)
+MAX_PHOTO_BYTES = max(1, min(env_int("MAX_PHOTO_MB", 10), 10)) * 1024 * 1024
 
 
 def _owner_id():
@@ -165,18 +167,21 @@ def call_telegram(method, *args, **kwargs):
 
 
 def download_image(url, headers=None, max_bytes=MAX_PHOTO_BYTES):
-    """Содержимое картинки, либо None, если она недоступна или слишком большая."""
+    """Содержимое картинки в памяти (без записи на диск), либо None, если недоступна/тяжелее лимита."""
     try:
         with requests.get(url, headers=headers, timeout=20, stream=True) as response:
             response.raise_for_status()
             if not response.headers.get("Content-Type", "image/").startswith("image/"):
                 return None
-            data = b""
+            content_length = response.headers.get("Content-Length")
+            if content_length and content_length.isdigit() and int(content_length) > max_bytes:
+                return None
+            data = bytearray()
             for chunk in response.iter_content(64 * 1024):
-                data += chunk
+                data.extend(chunk)
                 if len(data) > max_bytes:
                     return None
-            return data or None
+            return bytes(data) or None
     except requests.RequestException as e:
         log.warning("Не удалось загрузить картинку: %s", e)
         return None

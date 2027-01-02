@@ -1,4 +1,6 @@
 """Бот e621: новинки по тегам и художникам, рулетка и топ вчерашнего дня."""
+import fnmatch
+import json
 import random
 import re
 import threading
@@ -19,6 +21,12 @@ from storage import BLOCK, PREFER
 API_URL = "https://e621.net"
 # e621 требует уникальный User-Agent с контактом автора
 HEADERS = {"User-Agent": env("E621_USER_AGENT")}
+# Необязательный вход в аккаунт e621 (Account → Manage API Access): открывает скрытые
+# для гостей посты и позволяет подтягивать чёрный список из профиля владельца.
+E621_USERNAME = env("E621_USERNAME", "")
+E621_API_KEY = env("E621_API_KEY", "")
+AUTH = (E621_USERNAME, E621_API_KEY) if E621_USERNAME and E621_API_KEY else None
+BLACKLIST_SYNC_SECONDS = 6 * 3600
 
 # e621 допускает не больше 40 тегов в запросе. Эти числа подобраны так, чтобы
 # в него влезали художники или любимые теги, фильтры и часть чёрного списка.
@@ -54,17 +62,38 @@ def chunks(items, size):
 limiter = RateLimiter(1)  # e621 разрешает не больше двух запросов в секунду
 
 
-def api_get(path, params):
+SCORE_TERM_RE = re.compile(r"^score:(<=|>=|<|>|=)?(-?\d+)$")
+
+
+def api_get(path, params=None, expect_list=True):
     limiter.wait()
-    response = requests.get(f"{API_URL}/{path}", headers=HEADERS, params=params, timeout=15)
+    response = requests.get(f"{API_URL}/{path}", headers=HEADERS, params=params, auth=AUTH, timeout=15)
     if response.status_code != 200:
         raise RuntimeError(f"Ошибка API e621: {response.status_code}")
     data = response.json()
+    if not expect_list:
+        if not isinstance(data, dict):
+            raise RuntimeError("Неожиданный формат ответа API e621")
+        return data
     if isinstance(data, dict):  # {"posts": [...]} в старом формате или {"tags": []} без результатов
         data = next(iter(data.values()), [])
     if not isinstance(data, list):
         raise RuntimeError("Неожиданный формат ответа API e621")
     return data
+
+
+def fetch_account_blacklist():
+    """Загружает строки чёрного списка из профиля E621_USERNAME на e621."""
+    if not AUTH:
+        return []
+    data = api_get(f"users/{quote(E621_USERNAME)}.json", expect_list=False)
+    raw = data.get("blacklisted_tags") or ""
+    rules = []
+    for line in raw.splitlines():
+        cleaned = line.strip()
+        if cleaned and not cleaned.startswith("#"):
+            rules.append(cleaned)
+    return rules
 
 
 def fetch_posts(tags, limit, page=None):
@@ -116,11 +145,67 @@ def post_tags(post):
     return set(tags or [])
 
 
-def is_blocked(post, blocked):
-    """Попадает ли пост под чёрный список. Кроме тегов в нём бывает rating:s, q или e."""
-    return bool(blocked) and (
-        f"rating:{post.get('rating')}" in blocked or not blocked.isdisjoint(post_tags(post))
-    )
+def post_meta(post):
+    files = post.get("files") if isinstance(post.get("files"), dict) else {}
+    return files.get("meta") or post.get("file") or {}
+
+
+def _match_term(post, tags, term):
+    """Проверяет один токен правила чёрного списка e621."""
+    t = term.lower()
+    if t.startswith("rating:"):
+        return (post.get("rating") or "").lower().startswith(t[7:8])
+    if t.startswith(("user:", "uploader:")):
+        want = t.split(":", 1)[1]
+        return (post.get("uploader_name") or "").lower() == want
+    if t.startswith("id:"):
+        return str(post.get("id")) == t[3:]
+    if t.startswith("type:"):
+        return (post_meta(post).get("ext") or "").lower() == t[5:]
+    m = SCORE_TERM_RE.match(t)
+    if m:
+        op, val = m.group(1) or "=", int(m.group(2))
+        sc = get_score(post)
+        return (
+            sc < val if op == "<" else
+            sc <= val if op == "<=" else
+            sc > val if op == ">" else
+            sc >= val if op == ">=" else
+            sc == val
+        )
+    if "*" in t:
+        return any(fnmatch.fnmatchcase(tag, t) for tag in tags)
+    return t in tags
+
+
+def matches_blacklist_rule(post, tags, rule):
+    """Строка чёрного списка e621: все токены через пробел работают как И, ~как ИЛИ, -отрицание."""
+    tokens = rule.split()
+    if not tokens:
+        return False
+    or_terms = []
+    for tok in tokens:
+        if tok.startswith("~") and len(tok) > 1:
+            or_terms.append(tok[1:])
+        elif tok.startswith("-") and len(tok) > 1:
+            if _match_term(post, tags, tok[1:]):
+                return False
+        else:
+            if not _match_term(post, tags, tok):
+                return False
+    if or_terms and not any(_match_term(post, tags, term) for term in or_terms):
+        return False
+    return True
+
+
+def is_blocked(post, blocked, account_rules=()):
+    """Попадает ли пост под чёрный список пользователя или правила из аккаунта e621."""
+    tags = post_tags(post)
+    if blocked and (f"rating:{post.get('rating')}" in blocked or not blocked.isdisjoint(tags)):
+        return True
+    if account_rules:
+        return any(matches_blacklist_rule(post, tags, rule) for rule in account_rules)
+    return False
 
 
 def artist_label(post):
@@ -142,24 +227,55 @@ def get_score(post):
     return 0
 
 
-def preview_images(post):
-    """Ссылки на превью от большой к маленькой.
+def media_badge(post):
+    """Подпись формата для видео, GIF и анимаций."""
+    meta = post_meta(post)
+    ext = (meta.get("ext") or "").lower()
+    duration = meta.get("duration")
+    if ext in ("webm", "mp4"):
+        if isinstance(duration, (int, float)) and duration > 0:
+            total_sec = max(1, int(round(duration)))
+            return f"🎬 Видео ({total_sec // 60}:{total_sec % 60:02d})"
+        return "🎬 Видео"
+    if ext == "gif":
+        return "🎞 GIF"
+    if ext == "swf" or (ext == "webp" and (duration or "animated" in post_tags(post))):
+        return "🎞 Анимация"
+    return ""
 
-    У видео и гифок sample может быть не картинкой, для них берём только preview."""
+
+def preview_images(post):
+    """Ссылки на картинку от максимального качества к превью (авто-фолбэк по лимиту веса).
+
+    Для видео и гифок оригинал не картинка — берём статичный sample/preview."""
     files = post.get("files") if isinstance(post.get("files"), dict) else {}
-    meta = files.get("meta") or post.get("file") or {}
-    is_picture = meta.get("ext") in ("jpg", "png", "webp")
+    meta = post_meta(post)
+    ext = (meta.get("ext") or "").lower()
+    is_picture = ext in ("jpg", "jpeg", "png", "webp") and not meta.get("duration")
     urls = []
+    if is_picture:
+        orig_new = (files.get("original") or {}).get("url")
+        orig_old = (post.get("file") or {}).get("url")
+        urls.extend([orig_new, orig_old])
     for size in ("sample", "preview") if is_picture else ("preview",):
         new_block, old_block = files.get(size) or {}, post.get(size) or {}
-        urls.append(new_block.get("jpg") or new_block.get("webp") or old_block.get("url"))
-    return tuple(url for url in urls if url)
+        urls.extend([new_block.get("jpg"), new_block.get("webp"), old_block.get("url")])
+    # Для гифок/видео: если в sample вдруг статичная картинка — поставим её перед мелким preview
+    if not is_picture:
+        sample_new = files.get("sample") or {}
+        sample_img = sample_new.get("jpg") or sample_new.get("webp")
+        if sample_img:
+            urls.insert(0, sample_img)
+    return tuple(dict.fromkeys(url for url in urls if url))
 
 
 def to_post(post):
+    badge = media_badge(post)
+    fmt_line = f"<b>Формат:</b> {badge}\n" if badge else ""
     return Post(
         str(post["id"]),
         f"<b>Художник:</b> {escape(artist_label(post))}\n"
+        f"{fmt_line}"
         f"<b>Рейтинг:</b> {RATINGS.get(post.get('rating'), 'неизвестен')}\n{post_url(post)}",
         preview_images(post),
     )
@@ -180,6 +296,34 @@ class E621Bot(ArtBot):
         super().__init__()
         self.settings["top"] = (f"Топ за вчера каждый день в {TOP_HOUR:02d}:{TOP_MINUTE:02d}", False)
         self._top_cache = OrderedDict()  # {запрос: (когда, посты)}: общий топ одинаков для всех
+        self._last_bl_sync = 0.0
+        self._account_blacklist = self._load_cached_account_blacklist()
+
+    def _load_cached_account_blacklist(self):
+        raw = self.storage.get_meta("account_blacklist")
+        if not raw:
+            return []
+        try:
+            data = json.loads(raw)
+            return data if isinstance(data, list) else []
+        except ValueError:
+            return []
+
+    def sync_account_blacklist(self, force=False):
+        if not AUTH:
+            return None
+        now = time.time()
+        if not force and now - self._last_bl_sync < BLACKLIST_SYNC_SECONDS:
+            return len(self._account_blacklist)
+        rules = fetch_account_blacklist()
+        self._account_blacklist = rules
+        self._last_bl_sync = now
+        self.storage.set_meta("account_blacklist", json.dumps(rules, ensure_ascii=False))
+        log.info("e621: синхронизирован чёрный список аккаунта (%s правил)", len(rules))
+        return len(rules)
+
+    def _account_rules_for(self, chat_id):
+        return self._account_blacklist if (AUTH and chat_id == OWNER_ID) else ()
 
     # --- Перенос данных владельца ---
 
@@ -219,6 +363,11 @@ class E621Bot(ArtBot):
         """Опрашивает художников пачками, каждого один раз для всех подписчиков.
 
         Новыми для человека считаются посты с ID больше baseline его подписки."""
+        if AUTH:
+            try:
+                self.sync_account_blacklist()
+            except Exception as e:
+                log.warning("e621: не удалось обновить чёрный список аккаунта: %s", e)
         subscriptions = self.storage.subscriptions_to_poll()
         if any(sub.baseline is None for sub in subscriptions):
             baseline = newest_post_id()
@@ -267,7 +416,7 @@ class E621Bot(ArtBot):
             for artist in tags.intersection(artists) for sub in by_artist[artist]
             if post["id"] > sub.baseline
             and (not sub.animation or "animation" in tags)
-            and not is_blocked(post, blocked[sub.chat_id])
+            and not is_blocked(post, blocked[sub.chat_id], self._account_rules_for(sub.chat_id))
         }
         if recipients:
             recipients -= self.storage.recipients_of(post["id"])
@@ -282,6 +431,8 @@ class E621Bot(ArtBot):
         self.add_command("blacklist", "Чёрный список тегов", self.cmd_blacklist, heavy=True)
         self.add_command("daily", "Рулетка: случайный тег из подписок и две работы", self.cmd_daily, heavy=True)
         self.add_command("top", f"Топ-{TOP_COUNT} за вчера", self.cmd_top, heavy=True)
+        self.add_command("sync_blacklist", "Синхронизировать чёрный список из аккаунта e621",
+                         self.cmd_sync_blacklist, owner_only=True, heavy=True)
         self.add_callback("anim", self.on_anim)
         self.add_callback("list", self.on_list)
         self.add_callback("reroll", self.on_reroll)
@@ -388,9 +539,24 @@ class E621Bot(ArtBot):
         return self._tags_command(request, PREFER, "prefs", "❤️ <b>Любимые теги</b>",
                                   "По ним рулетка и топ подбирают посты в первую очередь.")
 
+    def cmd_sync_blacklist(self, _request):
+        if not AUTH:
+            return (
+                "Вход в аккаунт e621 не настроен. Добавь <code>E621_USERNAME</code> и "
+                "<code>E621_API_KEY</code> (e621 → Account → Manage API Access) в <code>.env</code> "
+                "и перезапусти бота."
+            )
+        count = self.sync_account_blacklist(force=True)
+        return f"✅ Чёрный список из аккаунта <b>{escape(E621_USERNAME)}</b> обновлён: правил <b>{count}</b>."
+
     def cmd_blacklist(self, request):
-        return self._tags_command(request, BLOCK, "blacklist", "🚫 <b>Чёрный список</b>",
-                                  "Посты с этими тегами не приходят. Рейтинг тоже можно скрыть: rating:e")
+        desc = "Посты с этими тегами не приходят. Рейтинг тоже можно скрыть: rating:e"
+        if request.is_owner and AUTH:
+            desc += (
+                f"\n🔐 Аккаунт e621: <b>{escape(E621_USERNAME)}</b> "
+                f"(подтянуто правил: {len(self._account_blacklist)}, обновить: /sync_blacklist)"
+            )
+        return self._tags_command(request, BLOCK, "blacklist", "🚫 <b>Чёрный список</b>", desc)
 
     def _tags_command(self, request, kind, command, title, description):
         """/команда [list], /команда [add] теги, /команда remove теги."""
@@ -464,8 +630,10 @@ class E621Bot(ArtBot):
         artist = f"{sub.author} animation" if sub.animation else sub.author
         filters = f"score:>30 -sketch order:random{self._exclusions(blocked)}"
 
+        account_rules = self._account_rules_for(chat_id)
+
         def search(query):
-            return [post for post in fetch_posts(query, 100) if not is_blocked(post, blocked)]
+            return [post for post in fetch_posts(query, 100) if not is_blocked(post, blocked, account_rules)]
 
         matched = []
         if prefs:
@@ -534,19 +702,20 @@ class E621Bot(ArtBot):
     def _get_top(self, chat_id, day):
         """До половины мест по любимым тегам, остальное из общего топа."""
         blocked = set(self.storage.tags(chat_id, BLOCK))
+        account_rules = self._account_rules_for(chat_id)
         filters = f"date:{day.isoformat()} order:score"
         preferred = []
         prefs = self.storage.tags(chat_id, PREFER)[:PREFS_PER_QUERY]
         if prefs:
             wanted = " ".join(f"~{tag}" for tag in prefs)
             found = fetch_posts(f"{wanted} {filters}{self._exclusions(blocked)}", TOP_COUNT * 3)
-            preferred = [post for post in found if not is_blocked(post, blocked)][:TOP_COUNT // 2]
+            preferred = [post for post in found if not is_blocked(post, blocked, account_rules)][:TOP_COUNT // 2]
 
         seen = {post["id"] for post in preferred}
 
         def others(query, limit):
             return [post for post in self._cached_posts(query, limit)
-                    if post["id"] not in seen and not is_blocked(post, blocked)]
+                    if post["id"] not in seen and not is_blocked(post, blocked, account_rules)]
 
         common = others(filters, 100)  # один запрос на всех
         if len(common) < TOP_COUNT and blocked:  # чёрный список отсеял почти всё

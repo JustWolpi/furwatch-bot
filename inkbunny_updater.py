@@ -71,8 +71,19 @@ class Inkbunny:
         raise RuntimeError(f"Ошибка поиска: {data.get('error_message', 'неизвестная ошибка')}")
 
 
+def media_badge(sub):
+    mime = (sub.get("mimetype") or "").lower()
+    if mime.startswith("video/"):
+        return "🎬 Видео"
+    if mime == "image/gif":
+        return "🎞 GIF"
+    if mime == "application/x-shockwave-flash":
+        return "🎞 Flash"
+    return ""
+
+
 def preview_images(sub):
-    """Ссылки на превью: экранный размер картинки, затем миниатюры."""
+    """Ссылки на картинку от максимального качества к миниатюрам (авто-фолбэк по лимиту веса)."""
     keys = [
         "thumbnail_url_huge_noncustom",
         "thumbnail_url_huge",
@@ -80,17 +91,19 @@ def preview_images(sub):
         "thumbnail_url_medium",
     ]
     if sub.get("mimetype") in ("image/jpeg", "image/png"):
-        keys.insert(0, "file_url_screen")
+        keys = ["file_url_full", "file_url_screen", *keys]
     urls = (sub[key] for key in keys if sub.get(key))
-    return tuple(dict.fromkeys(urls))[:3]
+    return tuple(dict.fromkeys(urls))[:4]
 
 
 def to_post(sub, artist):
     sub_id = str(sub["submission_id"])
+    badge = media_badge(sub)
+    badge_line = f"\n{badge}" if badge else ""
     return Post(
         sub_id,
         f"Пост от <b>{escape(sub.get('username') or artist)}</b>!\n\n"
-        f"<b>{escape(sub.get('title') or 'Без названия')}</b>\n"
+        f"<b>{escape(sub.get('title') or 'Без названия')}</b>{badge_line}\n"
         f"{API_URL}/submissionview.php?id={sub_id}",
         preview_images(sub),
         # Работы «только для друзей» видны аккаунту владельца, другим их не показываем

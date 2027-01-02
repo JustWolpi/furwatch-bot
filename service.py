@@ -108,7 +108,7 @@ class ArtBot:
     remove_description = "Отписаться от авторов"
     status_noun = "Авторов"
     image_headers = None
-    caption_above_media = False
+    caption_above_media = True
     owner_only_bot = False
 
     def __init__(self):

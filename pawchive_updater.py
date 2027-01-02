@@ -24,6 +24,10 @@ HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
                   "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
 }
+# Серверы n1..n4.pawchive.pw отдают оригиналы ботам с честным User-Agent (при лимите ≤ 1 req/s)
+IMAGE_HEADERS = {
+    "User-Agent": "FurwatchBot/1.2 (+https://github.com/JustWolpi/furwatch-bot)",
+}
 AUTHOR_LINK_RE = re.compile(r"(\w+)/user/([\w-]+)")
 
 # Имя подставляется при отправке: каждый видит автора под именем из своего списка
@@ -81,8 +85,9 @@ def parse_links(text):
                               for service, author_id in AUTHOR_LINK_RE.findall(text)))
 
 
-IMAGE_EXTS = (".jpg", ".jpeg", ".png", ".webp", ".gif")
 PREVIEW_EXTS = (".jpg", ".jpeg", ".png", ".webp")
+GIF_EXTS = (".gif",)
+VIDEO_EXTS = (".mp4", ".webm", ".mov", ".m4v", ".mkv")
 
 
 def collect_files(post):
@@ -101,31 +106,41 @@ def collect_files(post):
 
 
 def preview_images(post):
-    paths = [item["path"] for item in collect_files(post)]
-    return tuple(
-        THUMBNAIL_URL.format(path=path) for path in paths
-        if path.lower().endswith(PREVIEW_EXTS)
-    )[:1]
+    """Сначала оригинал в максимальном качестве, затем запасная миниатюра."""
+    for item in collect_files(post):
+        path = item["path"]
+        if not path.lower().endswith(PREVIEW_EXTS):
+            continue
+        urls = []
+        server = (item.get("server") or "").rstrip("/")
+        if server:
+            urls.append(f"{server}/data{path}")
+        urls.append(THUMBNAIL_URL.format(path=path))
+        return tuple(dict.fromkeys(urls))
+    return ()
 
 
 def attachment_summary(post, has_preview):
-    """Подпись о количестве оставшихся фото и других вложений."""
+    """Подпись формата (видео/GIF) и количества оставшихся фото/вложений."""
     files = collect_files(post)
-    total = len(files)
-    if not total:
+    if not files:
         return ""
-    image_count = sum(1 for item in files if item["path"].lower().endswith(IMAGE_EXTS))
-    other_count = total - image_count
-    if has_preview:
-        extra_images = max(0, image_count - 1)
-        if extra_images > 0 and other_count > 0:
-            return f"\n📎 Ещё фото: {extra_images}, других вложений: {other_count}"
-        if extra_images > 0:
-            return f"\n📎 Ещё фото: {extra_images}"
-        if other_count > 0:
-            return f"\n📎 Ещё вложений: {other_count}"
-        return ""
-    return f"\n📎 Вложений: {total}"
+    static_images = sum(1 for item in files if item["path"].lower().endswith(PREVIEW_EXTS))
+    gifs = sum(1 for item in files if item["path"].lower().endswith(GIF_EXTS))
+    videos = sum(1 for item in files if item["path"].lower().endswith(VIDEO_EXTS))
+    other = len(files) - static_images - gifs - videos
+
+    parts = []
+    if videos:
+        parts.append("🎬 Видео" if videos == 1 else f"🎬 Видео: {videos}")
+    if gifs:
+        parts.append("🎞 GIF" if gifs == 1 else f"🎞 GIF: {gifs}")
+    extra_photos = max(0, static_images - (1 if has_preview else 0))
+    if extra_photos:
+        parts.append(f"🖼 Ещё фото: {extra_photos}" if has_preview else f"🖼 Фото: {extra_photos}")
+    if other:
+        parts.append(f"📎 Ещё вложений: {other}" if (has_preview or parts) else f"📎 Вложений: {other}")
+    return ("\n" + " · ".join(parts)) if parts else ""
 
 
 def load_posts(author, session):
@@ -165,8 +180,7 @@ class PawchiveBot(ArtBot):
     name = "pawchive"
     title = "Pawchive"
     add_example = f"/add https://{DOMAIN}/patreon/user/123"
-    image_headers = HEADERS
-    caption_above_media = True
+    image_headers = IMAGE_HEADERS
     owner_only_bot = not env_bool("PAWCHIVE_FOR_USERS", True)
 
     def migrate_data(self):
