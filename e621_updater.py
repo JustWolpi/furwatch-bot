@@ -189,7 +189,12 @@ class E621Bot(ArtBot):
             artists = {name: {} for name in env_list("E621_ARTISTS")}
             artists.update({name: {"animation": True} for name in env_list("E621_ANIMATION_ONLY_ARTISTS")})
         sent = read_sent("e621_sent.txt")
-        last_id = max((int(post_id) for post_id in sent if post_id.isdigit()), default=None)
+        try:
+            current_max = newest_post_id()
+        except Exception:
+            current_max = 10**9
+        valid_ids = [int(post_id) for post_id in sent if post_id.isdigit() and int(post_id) <= current_max]
+        last_id = max(valid_ids, default=None)
 
         for name, options in artists.items():
             tag = name.lower().lstrip("~")
